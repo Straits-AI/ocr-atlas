@@ -7,8 +7,8 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
+node_modules/
+dist/
 dist-ssr
 *.local
 
@@ -22,3 +22,12 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Downloaded model files
+public/models/**/*.onnx
+public/models/**/*.txt
+public/models/**/vocab.txt
+public/models/**/config.json
+public/models/**/tokenizer.json
+public/models/**/tokenizer_config.json
+public/models/**/special_tokens_map.json
