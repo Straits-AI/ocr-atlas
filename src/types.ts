@@ -32,6 +32,13 @@ export type DocumentRecord = {
   meta?: Record<string, string | number>;
 };
 
+export type PreprocessOptions = {
+  dedupe: boolean;
+  chunking: boolean;
+  chunkSize: number;
+  chunkOverlap: number;
+};
+
 /* ── Pipeline ── */
 
 export type PipelineOptions = {
