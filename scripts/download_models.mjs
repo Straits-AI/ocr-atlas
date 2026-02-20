@@ -1,6 +1,7 @@
 import { mkdirSync, createWriteStream, existsSync } from 'fs';
 import { join } from 'path';
 import { get } from 'https';
+import { get as httpGet } from 'http';
 
 const MODELS = [
   // PP-OCRv4 detection model
@@ -15,7 +16,7 @@ const MODELS = [
   },
   // Dictionary
   {
-    url: 'https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ppocr_keys_v1.txt',
+    url: 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/release/2.7/ppocr/utils/ppocr_keys_v1.txt',
     dest: 'public/models/ppocr-v4/ppocr_keys_v1.txt',
   },
   // MiniLM-L6-v2 embedding model
@@ -59,9 +60,16 @@ function download(url, dest) {
     console.log(`  GET  ${dest}`);
     const file = createWriteStream(fullDest);
     const request = (targetUrl) => {
-      get(targetUrl, (res) => {
+      const parsedUrl = new URL(targetUrl);
+      const getter = parsedUrl.protocol === 'https:' ? get : httpGet;
+      getter(targetUrl, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          return request(res.headers.location);
+          let redirectUrl = res.headers.location;
+          // Handle relative redirects
+          if (redirectUrl.startsWith('/')) {
+            redirectUrl = `${parsedUrl.protocol}//${parsedUrl.host}${redirectUrl}`;
+          }
+          return request(redirectUrl);
         }
         if (res.statusCode !== 200) {
           reject(new Error(`HTTP ${res.statusCode} for ${targetUrl}`));
