@@ -19,7 +19,7 @@ ocr-atlas is a privacy-first, browser-based document intelligence tool that exte
 | Input methods | File upload (single + batch), clipboard paste, camera capture | Maximum flexibility |
 | MVP scope | Full pipeline: OCR + embed + cluster + visualize | Not OCR-only |
 | VQA | Not included | Will be a separate layer on top of RAG later |
-| OCR library | @gutenye/ocr-browser | Wraps PaddleOCR ONNX with ONNX Runtime Web, handles pre/post-processing |
+| OCR runtime | Raw onnxruntime-web + OffscreenCanvas | Runs directly in Web Worker, no DOM dependencies, custom pre/post-processing |
 
 ## Architecture
 
