@@ -7,6 +7,9 @@ import CorpusOverview from './components/CorpusOverview';
 import TopicBreakdown from './components/TopicBreakdown';
 import TopicDetail from './components/TopicDetail';
 import DocumentDetail from './components/DocumentDetail';
+import SearchPanel from './components/SearchPanel';
+import CompliancePanel from './components/CompliancePanel';
+import AnalyticsPanel from './components/AnalyticsPanel';
 
 import { parseFile, detectLanguage } from './lib/ingest';
 import { exportJson, exportCsv } from './lib/exports';
@@ -19,6 +22,12 @@ import type {
   PipelineSummary,
   AppPhase,
   ProgressState,
+  SearchResult,
+  SummariseResult,
+  Entity,
+  ComplianceRule,
+  ComplianceResult,
+  AnalyticsResult,
 } from './types';
 
 /* ── Default pipeline options ── */
@@ -56,6 +65,27 @@ function App() {
   /* ── Refs ── */
   const workerRef = useRef<Worker | null>(null);
   const pendingTextDocsRef = useRef<DocumentRecord[]>([]);
+  const pendingRequestsRef = useRef<Map<string, (result: unknown) => void>>(new Map());
+
+  /* ── Worker request helper ── */
+
+  const sendRequest = useCallback(<T,>(msg: Record<string, unknown>): Promise<T> => {
+    return new Promise<T>((resolve, reject) => {
+      const requestId = crypto.randomUUID();
+      const timeout = setTimeout(() => {
+        pendingRequestsRef.current.delete(requestId);
+        reject(new Error('Request timed out'));
+      }, 30000);
+
+      pendingRequestsRef.current.set(requestId, (result: unknown) => {
+        clearTimeout(timeout);
+        pendingRequestsRef.current.delete(requestId);
+        resolve(result as T);
+      });
+
+      workerRef.current?.postMessage({ ...msg, requestId });
+    });
+  }, []);
 
   /* ── Derived values ── */
 
@@ -116,7 +146,7 @@ function App() {
         case 'ocr-progress':
           setOcrProgress((prev) => {
             const next = new Map(prev);
-            next.set(msg.imageId, msg.percent);
+            next.set(msg.imageId, msg.percent / 100);
             return next;
           });
           break;
@@ -151,8 +181,8 @@ function App() {
           const merged = [...pendingTextDocsRef.current, ...ocrDocs];
           setAllDocs(merged);
 
-          if (merged.length > 0) {
-            // Derive effective cluster count here since runPipeline callback may be stale
+          if (merged.length >= 3) {
+            // Only run topic clustering pipeline when there are enough docs
             const k = merged.length;
             const effectiveClusterCount = Math.max(2, Math.round(Math.sqrt(k / 2)));
             const options: PipelineOptions = {
@@ -167,6 +197,7 @@ function App() {
             };
             w.postMessage({ type: 'run', docs: merged, options });
           } else {
+            // Too few docs for clustering — just show OCR results
             setIsProcessing(false);
           }
           break;
@@ -194,17 +225,30 @@ function App() {
           break;
 
         case 'evidence':
-          // Evidence responses can be handled by future interactive features
-          break;
-
         case 'assign':
-          // Assign responses can be handled by future interactive features
-          break;
-
         case 'rationale':
-          // Rationale responses can be handled by future interactive features
+        case 'search':
+        case 'summarise':
+        case 'entities':
+        case 'compliance':
+        case 'analytics': {
+          const resolver = pendingRequestsRef.current.get(msg.requestId);
+          if (resolver) {
+            resolver(msg.result);
+          }
+          break;
+        }
+
+        case 'log':
+          console.log('[Worker]', msg.message);
           break;
       }
+    };
+
+    w.onerror = (e) => {
+      console.error('[Worker Error]', e.message, e);
+      setPipelineError('Worker error: ' + e.message);
+      setIsProcessing(false);
     };
 
     w.postMessage({ type: 'capabilities' });
@@ -326,6 +370,51 @@ function App() {
     }));
     exportCsv(rows, 'ocr-atlas-export.csv');
   }, [pipelineSummary, allDocs, clusterNames]);
+
+  /* ── Intelligence callbacks ── */
+
+  const handleSemanticSearch = useCallback(
+    async (query: string, topK: number): Promise<SearchResult[]> => {
+      return sendRequest<SearchResult[]>({ type: 'search', query, topK });
+    },
+    [sendRequest],
+  );
+
+  const handleSummariseDoc = useCallback(
+    async (docIndex: number): Promise<SummariseResult> => {
+      return sendRequest<SummariseResult>({ type: 'summarise', docIndex, topK: 3 });
+    },
+    [sendRequest],
+  );
+
+  const handleSummariseCluster = useCallback(
+    async (clusterId: number): Promise<SummariseResult> => {
+      return sendRequest<SummariseResult>({ type: 'summarise', clusterId, topK: 3 });
+    },
+    [sendRequest],
+  );
+
+  const handleExtractEntities = useCallback(
+    async (docIndex: number): Promise<Entity[]> => {
+      const result = await sendRequest<{ entities: Entity[] }>({ type: 'entities', docIndex });
+      return result.entities;
+    },
+    [sendRequest],
+  );
+
+  const handleRunCompliance = useCallback(
+    async (rules: ComplianceRule[], scope: 'all' | number): Promise<ComplianceResult> => {
+      return sendRequest<ComplianceResult>({ type: 'compliance', rules, scope });
+    },
+    [sendRequest],
+  );
+
+  const handleRunAnalytics = useCallback(
+    async (): Promise<AnalyticsResult> => {
+      return sendRequest<AnalyticsResult>({ type: 'analytics' });
+    },
+    [sendRequest],
+  );
 
   /* ── Selected cluster / doc helpers ── */
 
@@ -678,14 +767,30 @@ function App() {
               onSelectCluster={setSelectedClusterId}
               totalDocs={allDocs.length}
             />
+
+            <AnalyticsPanel
+              clusterNames={clusterNames}
+              onRunAnalytics={handleRunAnalytics}
+            />
           </div>
 
           {/* Right column */}
           <div className="dashboard-right">
+            <SearchPanel
+              onSearch={handleSemanticSearch}
+              onSelectDoc={setSelectedDocIndex}
+            />
+
             <CorpusOverview
               docs={allDocs}
               ocrResults={ocrResults}
               language={language}
+            />
+
+            <CompliancePanel
+              docs={allDocs}
+              clusterCount={pipelineSummary.clusters.length}
+              onRunCompliance={handleRunCompliance}
             />
 
             {selectedCluster && (
@@ -698,6 +803,7 @@ function App() {
                 onRename={(name) => handleRenameCluster(selectedCluster.id, name)}
                 onMerge={handleMergeCluster}
                 onSplit={handleSplitCluster}
+                onSummarise={handleSummariseCluster}
               />
             )}
 
@@ -706,6 +812,9 @@ function App() {
                 doc={selectedDoc}
                 image={selectedDocImage}
                 ocrResult={selectedDocOcrResult}
+                docIndex={selectedDocIndex ?? undefined}
+                onSummarise={handleSummariseDoc}
+                onExtractEntities={handleExtractEntities}
               />
             )}
 

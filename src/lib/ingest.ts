@@ -1,5 +1,12 @@
 import Papa from 'papaparse';
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
 import type { DocumentRecord, PreprocessOptions } from '../types';
+
+// Use bundled worker for pdf.js (Vite will handle the import)
+GlobalWorkerOptions.workerSrc = new URL(
+  'pdfjs-dist/build/pdf.worker.min.mjs',
+  import.meta.url,
+).toString();
 
 const TEXT_FIELD_CANDIDATES = [
   'text',
@@ -181,9 +188,47 @@ export const parsePlainText = (text: string, prefix: string = 'text'): DocumentR
   return blocks.map((block, index) => toDocumentFromText(block, index, prefix));
 };
 
+export const parsePdf = async (file: File): Promise<DocumentRecord[]> => {
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await getDocument({ data: arrayBuffer }).promise;
+  const pages: string[] = [];
+
+  for (let i = 1; i <= pdf.numPages; i += 1) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    const text = content.items
+      .map((item) => ('str' in item ? item.str : ''))
+      .join(' ');
+    if (text.trim()) {
+      pages.push(text.trim());
+    }
+  }
+
+  if (pages.length === 0) {
+    return [];
+  }
+
+  // Combine all pages into a single document
+  const fullText = pages.join('\n\n');
+  return [
+    {
+      id: buildId('pdf', 0),
+      title: file.name.replace(/\.pdf$/i, ''),
+      text: normalizeWhitespace(fullText),
+      source: 'file',
+      meta: { pages: pdf.numPages, format: 'pdf' },
+    },
+  ];
+};
+
 export const parseFile = async (file: File): Promise<DocumentRecord[]> => {
-  const text = await file.text();
   const name = file.name.toLowerCase();
+
+  if (name.endsWith('.pdf')) {
+    return parsePdf(file);
+  }
+
+  const text = await file.text();
 
   if (name.endsWith('.jsonl') || name.endsWith('.ndjson')) {
     return parseJsonl(text);

@@ -1,9 +1,13 @@
-import type { DocumentRecord, ImageRecord, OcrResult } from '../types';
+import { useState, useCallback } from 'react';
+import type { DocumentRecord, Entity, ImageRecord, OcrResult, SummariseResult } from '../types';
 
 type DocumentDetailProps = {
   doc: DocumentRecord;
   image?: ImageRecord;
   ocrResult?: OcrResult;
+  onSummarise?: (docIndex: number) => Promise<SummariseResult>;
+  onExtractEntities?: (docIndex: number) => Promise<Entity[]>;
+  docIndex?: number;
 };
 
 function getSourceLabel(source?: string): string {
@@ -33,11 +37,48 @@ function getSourceBadgeColor(source?: string): string {
   }
 }
 
+const ENTITY_COLORS: Record<string, string> = {
+  date: '#6366f1',
+  email: '#0ea5e9',
+  phone: '#8b5cf6',
+  money: '#22c55e',
+  percentage: '#f59e0b',
+};
+
 export default function DocumentDetail({
   doc,
   image,
   ocrResult,
+  onSummarise,
+  onExtractEntities,
+  docIndex,
 }: DocumentDetailProps) {
+  const [summary, setSummary] = useState<SummariseResult | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [entities, setEntities] = useState<Entity[] | null>(null);
+  const [entitiesLoading, setEntitiesLoading] = useState(false);
+
+  const handleSummarise = useCallback(async () => {
+    if (!onSummarise || docIndex === undefined) return;
+    setSummaryLoading(true);
+    try {
+      const res = await onSummarise(docIndex);
+      setSummary(res);
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [onSummarise, docIndex]);
+
+  const handleExtractEntities = useCallback(async () => {
+    if (!onExtractEntities || docIndex === undefined) return;
+    setEntitiesLoading(true);
+    try {
+      const res = await onExtractEntities(docIndex);
+      setEntities(res);
+    } finally {
+      setEntitiesLoading(false);
+    }
+  }, [onExtractEntities, docIndex]);
   const isOcr = doc.source === 'ocr' && image && ocrResult;
 
   const badgeStyle: React.CSSProperties = {
@@ -284,6 +325,127 @@ export default function DocumentDetail({
                 ))}
               </div>
             </>
+          )}
+        </>
+      )}
+
+      {/* Intelligence actions */}
+      {(onSummarise || onExtractEntities) && (
+        <>
+          <div style={sectionTitleStyle}>Intelligence</div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            {onSummarise && (
+              <button
+                type="button"
+                onClick={() => void handleSummarise()}
+                disabled={summaryLoading}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--line)',
+                  background: 'var(--panel-solid)',
+                  color: 'var(--text)',
+                  fontSize: 13,
+                  fontFamily: 'var(--font-body)',
+                  fontWeight: 500,
+                  cursor: summaryLoading ? 'wait' : 'pointer',
+                }}
+              >
+                {summaryLoading ? 'Summarising...' : 'Summarise'}
+              </button>
+            )}
+            {onExtractEntities && (
+              <button
+                type="button"
+                onClick={() => void handleExtractEntities()}
+                disabled={entitiesLoading}
+                style={{
+                  padding: '6px 14px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--line)',
+                  background: 'var(--panel-solid)',
+                  color: 'var(--text)',
+                  fontSize: 13,
+                  fontFamily: 'var(--font-body)',
+                  fontWeight: 500,
+                  cursor: entitiesLoading ? 'wait' : 'pointer',
+                }}
+              >
+                {entitiesLoading ? 'Extracting...' : 'Extract Entities'}
+              </button>
+            )}
+          </div>
+
+          {/* Summary output */}
+          {summary && summary.sentences.length > 0 && (
+            <div
+              style={{
+                padding: '12px 16px',
+                borderRadius: 'var(--radius-sm)',
+                borderLeft: '3px solid var(--accent)',
+                background: 'var(--panel-solid)',
+                marginBottom: 12,
+              }}
+            >
+              <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 6, fontFamily: 'var(--font-body)' }}>
+                Key Sentences
+              </div>
+              {summary.sentences.map((s, i) => (
+                <p
+                  key={i}
+                  style={{
+                    fontSize: 13,
+                    fontFamily: 'var(--font-body)',
+                    color: 'var(--text)',
+                    lineHeight: 1.6,
+                    margin: i < summary.sentences.length - 1 ? '0 0 8px' : 0,
+                  }}
+                >
+                  {s}
+                </p>
+              ))}
+            </div>
+          )}
+
+          {/* Entities output */}
+          {entities && entities.length > 0 && (
+            <div>
+              {(['date', 'email', 'phone', 'money', 'percentage'] as const).map((kind) => {
+                const kindEntities = entities.filter((e) => e.kind === kind);
+                if (kindEntities.length === 0) return null;
+                return (
+                  <div key={kind} style={{ marginBottom: 8 }}>
+                    <span style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', fontFamily: 'var(--font-body)' }}>
+                      {kind}
+                    </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                      {kindEntities.map((e, i) => (
+                        <span
+                          key={i}
+                          style={{
+                            display: 'inline-block',
+                            padding: '2px 8px',
+                            borderRadius: 12,
+                            background: ENTITY_COLORS[kind] ?? 'var(--line)',
+                            color: '#fff',
+                            fontSize: 12,
+                            fontFamily: 'var(--font-mono)',
+                            fontWeight: 500,
+                          }}
+                        >
+                          {e.text}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {entities && entities.length === 0 && (
+            <p style={{ fontSize: 13, color: 'var(--text-muted)', fontFamily: 'var(--font-body)' }}>
+              No entities found in this document.
+            </p>
           )}
         </>
       )}

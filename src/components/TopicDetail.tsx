@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { ClusterSummary, DocumentRecord, OcrResult } from '../types';
+import { useState, useCallback } from 'react';
+import type { ClusterSummary, DocumentRecord, OcrResult, SummariseResult } from '../types';
 
 type TopicDetailProps = {
   cluster: ClusterSummary;
@@ -10,6 +10,7 @@ type TopicDetailProps = {
   onRename: (name: string) => void;
   onMerge: () => void;
   onSplit: (k: number) => void;
+  onSummarise?: (clusterId: number) => Promise<SummariseResult>;
 };
 
 export default function TopicDetail({
@@ -21,10 +22,24 @@ export default function TopicDetail({
   onRename,
   onMerge,
   onSplit,
+  onSummarise,
 }: TopicDetailProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(clusterName);
   const [splitOpen, setSplitOpen] = useState(false);
+  const [summary, setSummary] = useState<SummariseResult | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+
+  const handleSummarise = useCallback(async () => {
+    if (!onSummarise) return;
+    setSummaryLoading(true);
+    try {
+      const res = await onSummarise(cluster.id);
+      setSummary(res);
+    } finally {
+      setSummaryLoading(false);
+    }
+  }, [onSummarise, cluster.id]);
 
   // Docs assigned to this cluster
   const clusterDocIndices: number[] = [];
@@ -250,6 +265,16 @@ export default function TopicDetail({
       {/* Actions */}
       <div style={sectionTitleStyle}>Actions</div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        {onSummarise && (
+          <button
+            type="button"
+            style={btnStyle}
+            onClick={() => void handleSummarise()}
+            disabled={summaryLoading}
+          >
+            {summaryLoading ? 'Summarising...' : 'Summarise'}
+          </button>
+        )}
         <button type="button" style={btnStyle} onClick={onMerge}>
           Merge
         </button>
@@ -306,6 +331,37 @@ export default function TopicDetail({
           )}
         </div>
       </div>
+
+      {/* Summary output */}
+      {summary && summary.sentences.length > 0 && (
+        <div
+          style={{
+            padding: '12px 16px',
+            borderRadius: 'var(--radius-sm)',
+            borderLeft: '3px solid var(--accent)',
+            background: 'var(--panel-solid)',
+            marginTop: 12,
+          }}
+        >
+          <div style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 6, fontFamily: 'var(--font-body)' }}>
+            Topic Summary
+          </div>
+          {summary.sentences.map((s, i) => (
+            <p
+              key={i}
+              style={{
+                fontSize: 13,
+                fontFamily: 'var(--font-body)',
+                color: 'var(--text)',
+                lineHeight: 1.6,
+                margin: i < summary.sentences.length - 1 ? '0 0 8px' : 0,
+              }}
+            >
+              {s}
+            </p>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

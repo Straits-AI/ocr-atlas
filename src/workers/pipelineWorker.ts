@@ -2,16 +2,28 @@
 import { UMAP } from 'umap-js';
 import { env, pipeline } from '@xenova/transformers';
 import { executionProviders } from '@xenova/transformers/src/backends/onnx.js';
-import { initOcr, runOcrOnBlob } from './ocr';
 import type { OcrResult } from './ocr';
 import type {
+  AnalyticsResult,
   AssignmentResult,
+  ClusterCohesion,
+  ClusterPairSimilarity,
   ClusterSummary,
+  ComplianceDocResult,
+  ComplianceResult,
+  ComplianceRule,
+  ComplianceRuleResult,
   DocumentRecord,
+  EntitiesResult,
+  Entity,
   EvidenceResult,
+  KeywordOverlap,
   PipelineOptions,
   PipelineSummary,
   RationaleResult,
+  SearchResult,
+  SummariseResult,
+  TemporalBucket,
 } from '../types';
 
 /* ── Hardcoded defaults (simplified from topic-atlas options) ── */
@@ -79,6 +91,39 @@ type CapabilitiesMessage = {
   type: 'capabilities';
 };
 
+type SearchMessage = {
+  type: 'search';
+  query: string;
+  topK: number;
+  requestId: string;
+};
+
+type SummariseMessage = {
+  type: 'summarise';
+  docIndex?: number;
+  clusterId?: number;
+  topK: number;
+  requestId: string;
+};
+
+type EntitiesMessage = {
+  type: 'entities';
+  docIndex: number;
+  requestId: string;
+};
+
+type ComplianceMessage = {
+  type: 'compliance';
+  rules: ComplianceRule[];
+  scope: 'all' | number; // 'all' or cluster id
+  requestId: string;
+};
+
+type AnalyticsMessage = {
+  type: 'analytics';
+  requestId: string;
+};
+
 type IncomingMessage =
   | RunMessage
   | OcrMessage
@@ -88,7 +133,12 @@ type IncomingMessage =
   | MergeMessage
   | SplitMessage
   | RationaleMessage
-  | CapabilitiesMessage;
+  | CapabilitiesMessage
+  | SearchMessage
+  | SummariseMessage
+  | EntitiesMessage
+  | ComplianceMessage
+  | AnalyticsMessage;
 
 type ProgressMessage = {
   type: 'progress';
@@ -118,6 +168,36 @@ type RationaleResponse = {
   type: 'rationale';
   requestId: string;
   result: RationaleResult;
+};
+
+type SearchResponse = {
+  type: 'search';
+  requestId: string;
+  result: SearchResult[];
+};
+
+type SummariseResponse = {
+  type: 'summarise';
+  requestId: string;
+  result: SummariseResult;
+};
+
+type EntitiesResponse = {
+  type: 'entities';
+  requestId: string;
+  result: EntitiesResult;
+};
+
+type ComplianceResponse = {
+  type: 'compliance';
+  requestId: string;
+  result: ComplianceResult;
+};
+
+type AnalyticsResponse = {
+  type: 'analytics';
+  requestId: string;
+  result: AnalyticsResult;
 };
 
 type CapabilitiesResponse = {
@@ -236,7 +316,12 @@ const getEmbedder = async (
     embedderBackend !== requestedBackend
   ) {
     embedderModel = modelId;
-    env.allowRemoteModels = false;
+    // In production, allow remote models from HuggingFace CDN
+    // (embedding model is too large for static asset hosting)
+    // In blob workers (production), location.protocol is 'blob:' not 'https:',
+    // so check self.location.origin which preserves the page origin.
+    const isProduction = typeof self !== 'undefined' && self.location?.origin?.startsWith('https:');
+    env.allowRemoteModels = isProduction;
     env.allowLocalModels = true;
     env.localModelPath = '/models/';
 
@@ -249,7 +334,7 @@ const getEmbedder = async (
       configureExecutionProviders(backend === 'webgpu');
       embedderPromise = pipeline('feature-extraction', modelId, {
         quantized: false,
-        local_files_only: true,
+        local_files_only: !isProduction,
       }) as Promise<Embedder>;
       await embedderPromise;
     };
@@ -426,6 +511,10 @@ const postProgress = (step: string, percent: number, detail?: string) => {
 const postError = (message: string) => {
   const errorMessage: ErrorMessage = { type: 'error', message };
   ctx.postMessage(errorMessage);
+};
+
+const postLog = (message: string) => {
+  ctx.postMessage({ type: 'log', message });
 };
 
 const formatDuration = (seconds: number) => {
@@ -1334,7 +1423,20 @@ const runPipeline = async (docs: DocumentRecord[], options: PipelineOptions) => 
 /* ── OCR handler ── */
 
 const handleOcr = async (message: OcrMessage) => {
-  await initOcr(message.useWebGPU);
+  postLog('handleOcr started, images: ' + message.images.length + ', useWebGPU: ' + message.useWebGPU);
+
+  // Lazy import OCR module (avoids onnxruntime-web blocking worker init)
+  const { initOcr, runOcrOnBlob } = await import('./ocr');
+  postLog('OCR module imported');
+
+  try {
+    await initOcr(message.useWebGPU);
+    postLog('initOcr completed successfully');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    postLog('initOcr FAILED: ' + msg);
+    throw err;
+  }
 
   const results: OcrResult[] = [];
   for (const image of message.images) {
@@ -1695,6 +1797,380 @@ const handleRationale = (message: RationaleMessage) => {
   ctx.postMessage(response);
 };
 
+/* ── Search handler ── */
+
+const handleSearch = async (message: SearchMessage) => {
+  const current = analysis;
+  if (!current) {
+    postError('Pipeline not ready');
+    return;
+  }
+
+  const queryVec = await embedText(message.query, current.config);
+  const scored: { docIndex: number; score: number }[] = [];
+
+  for (let i = 0; i < current.vectors.length; i += 1) {
+    scored.push({ docIndex: i, score: dot(queryVec, current.vectors[i]) });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const topK = scored.slice(0, message.topK || 10);
+
+  const results: SearchResult[] = topK.map((item) => {
+    const doc = current.docs[item.docIndex];
+    return {
+      docIndex: item.docIndex,
+      score: item.score,
+      snippet: doc.text.slice(0, 150) + (doc.text.length > 150 ? '...' : ''),
+      title: doc.title ?? doc.id,
+    };
+  });
+
+  const response: SearchResponse = {
+    type: 'search',
+    requestId: message.requestId,
+    result: results,
+  };
+  ctx.postMessage(response);
+};
+
+/* ── Summarise handler ── */
+
+const handleSummarise = async (message: SummariseMessage) => {
+  const current = analysis;
+  if (!current) {
+    postError('Pipeline not ready');
+    return;
+  }
+
+  let text: string;
+  let referenceVec: ArrayLike<number>;
+  let reference: 'document' | 'cluster';
+
+  if (message.docIndex !== undefined) {
+    const doc = current.docs[message.docIndex];
+    if (!doc) {
+      postError('Document not found');
+      return;
+    }
+    text = doc.text;
+    referenceVec = current.vectors[message.docIndex];
+    reference = 'document';
+  } else if (message.clusterId !== undefined) {
+    const docIndices = current.clusterDocIndices[message.clusterId] ?? [];
+    text = docIndices.map((i) => current.docs[i].text).join('. ');
+    referenceVec = current.centroids[message.clusterId];
+    reference = 'cluster';
+  } else {
+    postError('Specify docIndex or clusterId');
+    return;
+  }
+
+  // Split into sentences
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 10);
+
+  if (sentences.length === 0) {
+    const response: SummariseResponse = {
+      type: 'summarise',
+      requestId: message.requestId,
+      result: { sentences: [], reference },
+    };
+    ctx.postMessage(response);
+    return;
+  }
+
+  // Cap at 50 sentences for performance
+  const capped = sentences.slice(0, 50);
+
+  // Embed sentences in batch
+  const embedder = await getEmbedder(current.config.embeddingModel, current.config.preferWebGPU);
+  const maxChars = Math.max(200, MAX_LENGTH * 8);
+  const sentenceVecs: Float32Array[] = [];
+
+  for (let start = 0; start < capped.length; start += BATCH_SIZE) {
+    const batch = capped.slice(start, start + BATCH_SIZE).map((s) => s.slice(0, maxChars));
+    const output = await embedder(batch, {
+      pooling: 'mean',
+      normalize: true,
+      truncation: true,
+      max_length: MAX_LENGTH,
+    });
+    sentenceVecs.push(...tensorToVectors(output));
+  }
+
+  // Score each sentence by similarity to reference vector
+  const scored = capped.map((sentence, i) => ({
+    sentence,
+    score: dot(sentenceVecs[i], referenceVec),
+    originalIndex: i,
+  }));
+
+  scored.sort((a, b) => b.score - a.score);
+  const topK = scored.slice(0, message.topK || 3);
+
+  // Return in original order
+  topK.sort((a, b) => a.originalIndex - b.originalIndex);
+
+  const response: SummariseResponse = {
+    type: 'summarise',
+    requestId: message.requestId,
+    result: {
+      sentences: topK.map((s) => s.sentence),
+      reference,
+    },
+  };
+  ctx.postMessage(response);
+};
+
+/* ── Entity extraction handler ── */
+
+const ENTITY_PATTERNS: { kind: Entity['kind']; regex: RegExp }[] = [
+  { kind: 'date', regex: /\b\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}\b/g },
+  { kind: 'date', regex: /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:,?\s+\d{4})?\b/gi },
+  { kind: 'date', regex: /\b\d{4}[\/\-]\d{2}[\/\-]\d{2}\b/g },
+  { kind: 'email', regex: /\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b/g },
+  { kind: 'phone', regex: /(?:\+?\d{1,3}[\s\-]?)?(?:\(?\d{2,4}\)?[\s\-]?)?\d{3,4}[\s\-]?\d{3,4}\b/g },
+  { kind: 'money', regex: /(?:\$|USD|EUR|GBP|£|€)\s?\d[\d,]*(?:\.\d{2})?\b/gi },
+  { kind: 'money', regex: /\b\d[\d,]*(?:\.\d{2})?\s?(?:USD|EUR|GBP|dollars?|pounds?|euros?)\b/gi },
+  { kind: 'percentage', regex: /\b\d+(?:\.\d+)?%/g },
+];
+
+const handleEntities = (message: EntitiesMessage) => {
+  const current = analysis;
+  if (!current) {
+    postError('Pipeline not ready');
+    return;
+  }
+
+  const doc = current.docs[message.docIndex];
+  if (!doc) {
+    postError('Document not found');
+    return;
+  }
+
+  const text = doc.text;
+  const seen = new Set<string>();
+  const entities: Entity[] = [];
+
+  for (const pattern of ENTITY_PATTERNS) {
+    const regex = new RegExp(pattern.regex.source, pattern.regex.flags);
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const key = `${pattern.kind}:${match.index}:${match[0]}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        entities.push({
+          kind: pattern.kind,
+          text: match[0],
+          start: match.index,
+        });
+      }
+    }
+  }
+
+  // Filter out phone patterns that are too short (likely false positives)
+  const filtered = entities.filter((e) => {
+    if (e.kind === 'phone') {
+      const digits = e.text.replace(/\D/g, '');
+      return digits.length >= 7;
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => a.start - b.start);
+
+  const response: EntitiesResponse = {
+    type: 'entities',
+    requestId: message.requestId,
+    result: { entities: filtered },
+  };
+  ctx.postMessage(response);
+};
+
+/* ── Compliance handler ── */
+
+const handleCompliance = async (message: ComplianceMessage) => {
+  const current = analysis;
+  if (!current) {
+    postError('Pipeline not ready');
+    return;
+  }
+
+  const docIndices: number[] =
+    message.scope === 'all'
+      ? current.docs.map((_, i) => i)
+      : current.clusterDocIndices[message.scope] ?? [];
+
+  const ruleResults: ComplianceRuleResult[] = [];
+
+  for (const rule of message.rules) {
+    const docResults: ComplianceDocResult[] = [];
+    const keywordMissIndices: number[] = [];
+
+    // Pass 1: Keyword match (sync)
+    for (const idx of docIndices) {
+      const text = current.docs[idx].text.toLowerCase();
+      const hasKeyword = rule.keywords.some((kw) =>
+        text.includes(kw.toLowerCase())
+      );
+      if (hasKeyword) {
+        docResults.push({ docIndex: idx, passed: true, matchType: 'keyword' });
+      } else {
+        keywordMissIndices.push(idx);
+      }
+    }
+
+    // Pass 2: Semantic match for misses (async)
+    if (keywordMissIndices.length > 0 && rule.keywords.length > 0) {
+      const ruleEmbeddings = await embedTerms(rule.keywords, current.config);
+      // Average rule keyword embeddings into a single rule vector
+      const dims = current.vectors[0]?.length ?? 384;
+      const ruleVec = new Float32Array(dims);
+      let count = 0;
+      ruleEmbeddings.forEach((vec) => {
+        for (let d = 0; d < dims; d += 1) {
+          ruleVec[d] += vec[d];
+        }
+        count += 1;
+      });
+      if (count > 0) {
+        for (let d = 0; d < dims; d += 1) {
+          ruleVec[d] /= count;
+        }
+        normalize(ruleVec);
+      }
+
+      for (const idx of keywordMissIndices) {
+        const sim = dot(ruleVec, current.vectors[idx]);
+        if (sim >= 0.55) {
+          docResults.push({ docIndex: idx, passed: true, matchType: 'semantic' });
+        } else {
+          docResults.push({ docIndex: idx, passed: false, matchType: 'none' });
+        }
+      }
+    } else {
+      for (const idx of keywordMissIndices) {
+        docResults.push({ docIndex: idx, passed: false, matchType: 'none' });
+      }
+    }
+
+    ruleResults.push({ rule, docs: docResults });
+  }
+
+  const response: ComplianceResponse = {
+    type: 'compliance',
+    requestId: message.requestId,
+    result: { rules: ruleResults },
+  };
+  ctx.postMessage(response);
+};
+
+/* ── Analytics handler ── */
+
+const handleAnalytics = (message: AnalyticsMessage) => {
+  const current = analysis;
+  if (!current) {
+    postError('Pipeline not ready');
+    return;
+  }
+
+  const clusterCount = current.centroids.length;
+
+  // Cluster cohesion: avg/median dot(docVec, centroid) per cluster
+  const cohesion: ClusterCohesion[] = [];
+  for (let c = 0; c < clusterCount; c += 1) {
+    const docIndices = current.clusterDocIndices[c] ?? [];
+    const centroid = current.centroids[c];
+    if (!centroid || docIndices.length === 0) {
+      cohesion.push({ clusterId: c, avg: 0, median: 0 });
+      continue;
+    }
+    const sims = docIndices.map((i) => dot(current.vectors[i], centroid));
+    sims.sort((a, b) => a - b);
+    const avg = sims.reduce((s, v) => s + v, 0) / sims.length;
+    const mid = Math.floor(sims.length / 2);
+    const median =
+      sims.length % 2 === 0
+        ? (sims[mid - 1] + sims[mid]) / 2
+        : sims[mid];
+    cohesion.push({ clusterId: c, avg, median });
+  }
+
+  // Inter-cluster similarity: centroid pairwise dot products
+  const interCluster: ClusterPairSimilarity[] = [];
+  for (let i = 0; i < clusterCount; i += 1) {
+    for (let j = i + 1; j < clusterCount; j += 1) {
+      interCluster.push({
+        clusterA: i,
+        clusterB: j,
+        similarity: dot(current.centroids[i], current.centroids[j]),
+      });
+    }
+  }
+  interCluster.sort((a, b) => b.similarity - a.similarity);
+
+  // Temporal bucketing: parse doc.meta.date -> quarterly buckets
+  const temporal: TemporalBucket[] = [];
+  const bucketMap = new Map<string, Record<number, number>>();
+
+  for (let i = 0; i < current.docs.length; i += 1) {
+    const dateStr = current.docs[i].meta?.date;
+    if (typeof dateStr !== 'string') continue;
+    const parsed = new Date(dateStr);
+    if (isNaN(parsed.getTime())) continue;
+    const year = parsed.getFullYear();
+    const quarter = Math.floor(parsed.getMonth() / 3) + 1;
+    const label = `${year} Q${quarter}`;
+    const clusterId = current.assignments[i];
+    if (clusterId < 0) continue;
+
+    if (!bucketMap.has(label)) {
+      bucketMap.set(label, {});
+    }
+    const bucket = bucketMap.get(label)!;
+    bucket[clusterId] = (bucket[clusterId] ?? 0) + 1;
+  }
+
+  const sortedLabels = Array.from(bucketMap.keys()).sort();
+  for (const label of sortedLabels) {
+    temporal.push({ label, counts: bucketMap.get(label)! });
+  }
+
+  // Keyword overlap: shared top-10 terms between cluster pairs
+  const keywordOverlap: KeywordOverlap[] = [];
+  // Build top-10 keywords per cluster from the label state
+  const ctfidfScores = computeCtfidfScores(
+    current.clusterDocIndices,
+    current.docLabelMaps,
+    current.labelVocab.length
+  );
+  const clusterTopTerms: string[][] = ctfidfScores.map((scores) => {
+    const indexed = scores.map((score, idx) => ({ score, idx }));
+    indexed.sort((a, b) => b.score - a.score);
+    return indexed.slice(0, 10).map((item) => current.labelVocab[item.idx]);
+  });
+
+  for (let i = 0; i < clusterCount; i += 1) {
+    const setA = new Set(clusterTopTerms[i]);
+    for (let j = i + 1; j < clusterCount; j += 1) {
+      const shared = clusterTopTerms[j].filter((t) => setA.has(t));
+      if (shared.length > 0) {
+        keywordOverlap.push({ clusterA: i, clusterB: j, shared });
+      }
+    }
+  }
+
+  const response: AnalyticsResponse = {
+    type: 'analytics',
+    requestId: message.requestId,
+    result: { cohesion, interCluster, temporal, keywordOverlap },
+  };
+  ctx.postMessage(response);
+};
+
 /* ── onmessage dispatcher ── */
 
 ctx.onmessage = (event: MessageEvent<IncomingMessage>) => {
@@ -1758,5 +2234,36 @@ ctx.onmessage = (event: MessageEvent<IncomingMessage>) => {
 
   if (message.type === 'rationale') {
     handleRationale(message);
+    return;
+  }
+
+  if (message.type === 'search') {
+    void handleSearch(message).catch((err) => {
+      postError(err instanceof Error ? err.message : 'Search failed');
+    });
+    return;
+  }
+
+  if (message.type === 'summarise') {
+    void handleSummarise(message).catch((err) => {
+      postError(err instanceof Error ? err.message : 'Summarise failed');
+    });
+    return;
+  }
+
+  if (message.type === 'entities') {
+    handleEntities(message);
+    return;
+  }
+
+  if (message.type === 'compliance') {
+    void handleCompliance(message).catch((err) => {
+      postError(err instanceof Error ? err.message : 'Compliance failed');
+    });
+    return;
+  }
+
+  if (message.type === 'analytics') {
+    handleAnalytics(message);
   }
 };

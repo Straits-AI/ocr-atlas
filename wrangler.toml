@@ -1,0 +1,10 @@
+name = "ocr-atlas"
+main = "worker/index.ts"
+compatibility_date = "2025-02-01"
+account_id = "1e0170aaabc90ecf5f466128d1f0466a"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+html_handling = "none"
+not_found_handling = "single-page-application"

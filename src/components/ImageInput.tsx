@@ -9,14 +9,14 @@ type ImageInputProps = {
   onTextFilesChange: (files: File[]) => void;
 };
 
-const TEXT_EXTENSIONS = new Set(['csv', 'json', 'jsonl', 'ndjson', 'txt']);
+const TEXT_EXTENSIONS = new Set(['csv', 'json', 'jsonl', 'ndjson', 'txt', 'pdf']);
 
 const isTextFile = (file: File): boolean => {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
   return TEXT_EXTENSIONS.has(ext);
 };
 
-const ACCEPTED_TYPES = 'image/*,.csv,.json,.jsonl,.ndjson,.txt';
+const ACCEPTED_TYPES = 'image/*,.csv,.json,.jsonl,.ndjson,.txt,.pdf';
 
 export default function ImageInput({
   images,
@@ -288,7 +288,7 @@ export default function ImageInput({
             opacity: 0.7,
           }}
         >
-          Supports: images, .csv, .json, .jsonl, .ndjson, .txt
+          Supports: images, .pdf, .csv, .json, .jsonl, .ndjson, .txt
         </p>
       </div>
 
@@ -531,14 +531,14 @@ export default function ImageInput({
                   left: 4,
                   fontSize: 9,
                   fontFamily: 'var(--font-mono)',
-                  background: 'var(--accent-2)',
+                  background: file.name.toLowerCase().endsWith('.pdf') ? '#dc2626' : 'var(--accent-2)',
                   color: '#fff',
                   padding: '1px 5px',
                   borderRadius: 4,
                   lineHeight: 1.4,
                 }}
               >
-                TXT
+                {file.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'TXT'}
               </span>
               <button
                 type="button"

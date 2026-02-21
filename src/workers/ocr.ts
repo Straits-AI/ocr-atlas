@@ -1,4 +1,24 @@
-import * as ort from 'onnxruntime-web';
+// Dynamic import using direct URL to bypass Vite's worker bundler.
+// The Vite plugin in vite.config.ts serves /ort.wasm.min.mjs and WASM files
+// directly from node_modules/onnxruntime-web/dist/.
+// The /* @vite-ignore */ comment prevents Vite from bundling this import,
+// which would break ONNX Runtime's internal dynamic WASM loading.
+type OrtModule = typeof import('onnxruntime-web');
+let ortModule: OrtModule | null = null;
+
+const getOrt = async (): Promise<OrtModule> => {
+  if (ortModule) return ortModule;
+  console.log('[OCR] Loading ONNX Runtime...');
+  // Use full URL because Vite may serve the worker as a blob URL,
+  // and ES module resolution in blob workers can't resolve bare paths.
+  const origin = self.location.origin;
+  ortModule = await import(/* @vite-ignore */ `${origin}/ort.wasm.min.mjs`) as OrtModule;
+  ortModule!.env.wasm.wasmPaths = `${origin}/`;
+  ortModule!.env.wasm.numThreads = 1;
+  ortModule!.env.logLevel = 'warning';
+  console.log('[OCR] ONNX Runtime loaded');
+  return ortModule!;
+};
 
 // ── Types ──
 
@@ -17,38 +37,75 @@ export type OcrResult = {
 
 // ── State ──
 
-let detSession: ort.InferenceSession | null = null;
-let recSession: ort.InferenceSession | null = null;
+let detSession: import('onnxruntime-web').InferenceSession | null = null;
+let recSession: import('onnxruntime-web').InferenceSession | null = null;
 let dictionary: string[] = [];
 
-const DET_MODEL_PATH = '/models/ppocr-v4/ch_PP-OCRv4_det_infer.onnx';
-const REC_MODEL_PATH = '/models/ppocr-v4/ch_PP-OCRv4_rec_infer.onnx';
-const DICT_PATH = '/models/ppocr-v4/ppocr_keys_v1.txt';
+// Use full URLs because the worker may run from a blob URL (production blob wrapper),
+// where absolute paths like '/models/...' can't be resolved by fetch().
+const ORIGIN = self.location.origin;
+const DET_MODEL_PATH = `${ORIGIN}/models/ppocr-v4/ch_PP-OCRv4_det_infer.onnx`;
+const REC_MODEL_PATH = `${ORIGIN}/models/ppocr-v4/ch_PP-OCRv4_rec_infer.onnx`;
+const DICT_PATH = `${ORIGIN}/models/ppocr-v4/ppocr_keys_v1.txt`;
+
+// ── Helpers ──
+
+const fetchAsArrayBuffer = async (url: string): Promise<ArrayBuffer> => {
+  console.log(`[OCR] Fetching ${url}...`);
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Failed to fetch ${url}: ${response.status}`);
+  const buffer = await response.arrayBuffer();
+  console.log(`[OCR] Fetched ${url} (${(buffer.byteLength / 1024 / 1024).toFixed(1)} MB)`);
+  return buffer;
+};
 
 // ── Initialization ──
 
 export const initOcr = async (useWebGPU: boolean): Promise<void> => {
   if (detSession && recSession) return;
 
-  const eps: ort.InferenceSession.ExecutionProviderConfig[] = useWebGPU
+  console.log('[OCR] initOcr called, useWebGPU:', useWebGPU);
+
+  const ort = await getOrt();
+
+  const eps: import('onnxruntime-web').InferenceSession.ExecutionProviderConfig[] = useWebGPU
     ? ['webgpu', 'wasm']
     : ['wasm'];
 
-  const sessionOptions: ort.InferenceSession.SessionOptions = {
+  const sessionOptions: import('onnxruntime-web').InferenceSession.SessionOptions = {
     executionProviders: eps,
   };
 
-  // Load models and dictionary in parallel
-  const [det, rec, dictText] = await Promise.all([
-    ort.InferenceSession.create(DET_MODEL_PATH, sessionOptions),
-    ort.InferenceSession.create(REC_MODEL_PATH, sessionOptions),
-    fetch(DICT_PATH).then((r) => r.text()),
+  // Fetch models as ArrayBuffers (avoids ONNX Runtime internal fetch issues in Workers)
+  console.log('[OCR] Fetching model files...');
+  const [detBuffer, recBuffer, dictText] = await Promise.all([
+    fetchAsArrayBuffer(DET_MODEL_PATH),
+    fetchAsArrayBuffer(REC_MODEL_PATH),
+    fetch(DICT_PATH).then((r) => {
+      if (!r.ok) throw new Error(`Failed to fetch dictionary: ${r.status}`);
+      return r.text();
+    }),
   ]);
+  console.log('[OCR] All model files fetched, creating ONNX sessions...');
+
+  // Create sessions from ArrayBuffers (more reliable in Worker context)
+  const [det, rec] = await Promise.all([
+    ort.InferenceSession.create(detBuffer, sessionOptions).then(s => {
+      console.log('[OCR] Detection session created');
+      return s;
+    }),
+    ort.InferenceSession.create(recBuffer, sessionOptions).then(s => {
+      console.log('[OCR] Recognition session created');
+      return s;
+    }),
+  ]);
+  console.log('[OCR] All ONNX sessions ready');
 
   detSession = det;
   recSession = rec;
   // Dictionary: one character per line, prepend blank for CTC
   dictionary = ['', ...dictText.split('\n').filter((l) => l.length > 0), ' '];
+  console.log('[OCR] Dictionary loaded, entries:', dictionary.length);
 };
 
 // ── Image preprocessing (OffscreenCanvas in worker) ──
@@ -65,9 +122,9 @@ const blobToImageData = async (blob: Blob): Promise<ImageData> => {
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
-const preprocessForDetection = (
+const preprocessForDetection = async (
   imageData: ImageData
-): { tensor: ort.Tensor; resizedW: number; resizedH: number } => {
+): Promise<{ tensor: import('onnxruntime-web').Tensor; resizedW: number; resizedH: number }> => {
   const { width, height, data } = imageData;
 
   // Resize so both dims are multiples of 32, min side >= 736
@@ -98,6 +155,7 @@ const preprocessForDetection = (
   // Suppress unused-variable warning for `data` from destructuring
   void data;
 
+  const ort = await getOrt();
   return {
     tensor: new ort.Tensor('float32', float32, [1, 3, resizedH, resizedW]),
     resizedW,
@@ -116,7 +174,7 @@ const findBoxes = (
   origH: number,
   threshold = 0.3,
   minArea = 50
-): [number, number, number, number][][] => {
+): OcrRegion['bbox'][] => {
   // Binary threshold
   const binary = new Uint8Array(mapH * mapW);
   for (let i = 0; i < binary.length; i++) {
@@ -152,7 +210,7 @@ const findBoxes = (
   // Extract bounding boxes per component
   const scaleX = origW / mapW;
   const scaleY = origH / mapH;
-  const boxes: [number, number, number, number][][] = [];
+  const boxes: OcrRegion['bbox'][] = [];
 
   for (let l = 1; l < nextLabel; l++) {
     let minX = mapW, minY = mapH, maxX = 0, maxY = 0;
@@ -190,7 +248,7 @@ const REC_MAX_WIDTH = 320;
 
 const cropAndResize = (
   imageData: ImageData,
-  box: [number, number, number, number][]
+  box: OcrRegion['bbox']
 ): Float32Array => {
   const [tl, tr, br, bl] = box;
   const cropW = Math.max(tr[0] - tl[0], br[0] - bl[0]);
@@ -276,7 +334,7 @@ export const runOcrOnBlob = async (
 
   // 2. Detection
   onProgress?.(25);
-  const { tensor: detInput, resizedW, resizedH } = preprocessForDetection(imageData);
+  const { tensor: detInput, resizedW, resizedH } = await preprocessForDetection(imageData);
   const detResults = await detSession!.run({ x: detInput });
   const probMap = detResults[Object.keys(detResults)[0]].data as Float32Array;
   const boxes = findBoxes(probMap, resizedW, resizedH, imageData.width, imageData.height);
@@ -296,6 +354,7 @@ export const runOcrOnBlob = async (
     const recW = Math.min(Math.round(REC_HEIGHT * aspect), REC_MAX_WIDTH);
 
     const pixels = cropAndResize(imageData, box);
+    const ort = await getOrt();
     const recInput = new ort.Tensor('float32', pixels, [1, 3, REC_HEIGHT, recW]);
     const recResults = await recSession!.run({ x: recInput });
     const output = recResults[Object.keys(recResults)[0]];
@@ -309,7 +368,7 @@ export const runOcrOnBlob = async (
       regions.push({
         text: text.trim(),
         confidence,
-        bbox: box as OcrRegion['bbox'],
+        bbox: box,
       });
     }
 

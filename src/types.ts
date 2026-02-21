@@ -92,6 +92,88 @@ export type RationaleResult = {
   nearestOutside: { clusterId: number; docIndex: number; similarity: number }[];
 };
 
+/* ── Search ── */
+
+export type SearchResult = {
+  docIndex: number;
+  score: number;
+  snippet: string;
+  title: string;
+};
+
+/* ── Summarisation ── */
+
+export type SummariseResult = {
+  sentences: string[];
+  reference: 'document' | 'cluster';
+};
+
+/* ── Entity Extraction ── */
+
+export type Entity = {
+  kind: 'date' | 'email' | 'phone' | 'money' | 'percentage';
+  text: string;
+  start: number;
+};
+
+export type EntitiesResult = {
+  entities: Entity[];
+};
+
+/* ── Compliance ── */
+
+export type ComplianceRule = {
+  label: string;
+  keywords: string[];
+};
+
+export type ComplianceDocResult = {
+  docIndex: number;
+  passed: boolean;
+  matchType: 'keyword' | 'semantic' | 'none';
+};
+
+export type ComplianceRuleResult = {
+  rule: ComplianceRule;
+  docs: ComplianceDocResult[];
+};
+
+export type ComplianceResult = {
+  rules: ComplianceRuleResult[];
+};
+
+/* ── Analytics ── */
+
+export type ClusterCohesion = {
+  clusterId: number;
+  avg: number;
+  median: number;
+};
+
+export type ClusterPairSimilarity = {
+  clusterA: number;
+  clusterB: number;
+  similarity: number;
+};
+
+export type TemporalBucket = {
+  label: string;
+  counts: Record<number, number>;
+};
+
+export type KeywordOverlap = {
+  clusterA: number;
+  clusterB: number;
+  shared: string[];
+};
+
+export type AnalyticsResult = {
+  cohesion: ClusterCohesion[];
+  interCluster: ClusterPairSimilarity[];
+  temporal: TemporalBucket[];
+  keywordOverlap: KeywordOverlap[];
+};
+
 /* ── Taxonomy ── */
 
 export type TaxonomySubgroup = {
