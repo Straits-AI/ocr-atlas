@@ -12,6 +12,7 @@ import CompliancePanel from './components/CompliancePanel';
 import AnalyticsPanel from './components/AnalyticsPanel';
 
 import { parseFile, detectLanguage } from './lib/ingest';
+import type { PdfOcrBlob } from './lib/ingest';
 import { exportJson, exportCsv } from './lib/exports';
 
 import type {
@@ -266,26 +267,33 @@ function App() {
     setPipelineError(null);
     setPipelineProgress(null);
 
-    // 1. Parse text files
+    // 1. Parse text files (PDFs may also produce image blobs for scanned pages)
     const textDocs: DocumentRecord[] = [];
+    const pdfOcrBlobs: PdfOcrBlob[] = [];
     for (const f of textFiles) {
-      const docs = await parseFile(f);
+      const { docs, ocrBlobs } = await parseFile(f);
       textDocs.push(...docs);
+      pdfOcrBlobs.push(...ocrBlobs);
     }
 
     // Store text docs so the OCR result handler can access them
     pendingTextDocsRef.current = textDocs;
 
-    // 2. If there are images, send OCR request
-    if (images.length > 0) {
+    // 2. Combine user images + scanned PDF page blobs for OCR
+    const allOcrItems = [
+      ...images.map((img) => ({ id: img.id, blob: img.blob })),
+      ...pdfOcrBlobs.map((p) => ({ id: p.id, blob: p.blob })),
+    ];
+
+    if (allOcrItems.length > 0) {
       workerRef.current?.postMessage({
         type: 'ocr',
-        images: images.map((img) => ({ id: img.id, blob: img.blob })),
+        images: allOcrItems,
         useWebGPU: preferWebGPU && webgpuAvailable,
       });
       // Worker will send ocr-result -> merge -> run pipeline
     } else {
-      // No images, go straight to pipeline
+      // No images or scanned pages, go straight to pipeline
       setAllDocs(textDocs);
       if (textDocs.length > 0) {
         runPipeline(textDocs);

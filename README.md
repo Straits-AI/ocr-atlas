@@ -10,7 +10,7 @@ Upload images (photos, scans, screenshots), PDFs, and text files. ocr-atlas extr
 
 ### Core Pipeline
 - **OCR**: PP-OCRv4 text detection + recognition (100+ languages, ~16MB models)
-- **PDF Support**: Client-side PDF text extraction via pdf.js
+- **PDF Support**: Hybrid PDF processing — extracts embedded text via pdf.js for native PDFs, automatically renders scanned pages to images and OCRs them via PP-OCRv4. Mixed PDFs (some text pages, some scanned) are handled per-page.
 - **Topic Modeling**: MiniLM-L6-v2 embeddings -> K-Means/DBSCAN clustering -> c-TF-IDF labeling
 - **Dashboard**: Interactive topic map, corpus overview, topic breakdown, document detail with OCR overlay
 
@@ -71,9 +71,11 @@ ONNX Runtime Web files (`ort.wasm.min.mjs`, `ort-wasm-simd-threaded.mjs`, `ort-w
 ### High-Level Flow
 
 ```
-Image Input -> [Worker: PP-OCRv4 OCR] -> DocumentRecord[] --+
-PDF   Input -> [Main: pdf.js extract] -> DocumentRecord[] --+
-Text  Input -> [Main: parseFile()]     -> DocumentRecord[] --+--> [Worker: Embed -> Cluster -> UMAP -> Label] -> Dashboard
+Image Input -> [Worker: PP-OCRv4 OCR] ---------> DocumentRecord[] --+
+PDF   Input -> [Main: pdf.js text extract] ----> DocumentRecord[] --+
+            -> [Main: render scanned pages] --+                     |
+            -> [Worker: PP-OCRv4 OCR] ---------> DocumentRecord[] --+
+Text  Input -> [Main: parseFile()] ------------> DocumentRecord[] --+--> [Worker: Embed -> Cluster -> UMAP -> Label] -> Dashboard
                                                              |
                                                   Merged corpus
                                                              |

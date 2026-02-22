@@ -188,40 +188,73 @@ export const parsePlainText = (text: string, prefix: string = 'text'): DocumentR
   return blocks.map((block, index) => toDocumentFromText(block, index, prefix));
 };
 
-export const parsePdf = async (file: File): Promise<DocumentRecord[]> => {
+/** Minimum extracted text length to consider a PDF page as "has text". */
+const PDF_TEXT_THRESHOLD = 50;
+
+export type PdfOcrBlob = { id: string; blob: Blob; name: string };
+
+export type ParseFileResult = {
+  docs: DocumentRecord[];
+  ocrBlobs: PdfOcrBlob[];
+};
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const renderPageToBlob = async (page: any): Promise<Blob> => {
+  const viewport = page.getViewport({ scale: 2.0 });
+  const canvas = document.createElement('canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const ctx = canvas.getContext('2d')!;
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  return new Promise<Blob>((resolve) =>
+    canvas.toBlob((b) => resolve(b!), 'image/png'),
+  );
+};
+
+export const parsePdf = async (file: File): Promise<ParseFileResult> => {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await getDocument({ data: arrayBuffer }).promise;
-  const pages: string[] = [];
+  const textPages: string[] = [];
+  const ocrBlobs: PdfOcrBlob[] = [];
+  const pdfName = file.name.replace(/\.pdf$/i, '');
 
   for (let i = 1; i <= pdf.numPages; i += 1) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
     const text = content.items
       .map((item) => ('str' in item ? item.str : ''))
-      .join(' ');
-    if (text.trim()) {
-      pages.push(text.trim());
+      .join(' ')
+      .trim();
+
+    if (text.length >= PDF_TEXT_THRESHOLD) {
+      textPages.push(text);
+    } else {
+      // Page has little/no embedded text — render to image for OCR
+      const blob = await renderPageToBlob(page);
+      ocrBlobs.push({
+        id: `pdf-${pdfName}-p${i}`,
+        blob,
+        name: `${pdfName} (page ${i})`,
+      });
     }
   }
 
-  if (pages.length === 0) {
-    return [];
-  }
-
-  // Combine all pages into a single document
-  const fullText = pages.join('\n\n');
-  return [
-    {
+  const docs: DocumentRecord[] = [];
+  if (textPages.length > 0) {
+    const fullText = textPages.join('\n\n');
+    docs.push({
       id: buildId('pdf', 0),
-      title: file.name.replace(/\.pdf$/i, ''),
+      title: pdfName,
       text: normalizeWhitespace(fullText),
       source: 'file',
-      meta: { pages: pdf.numPages, format: 'pdf' },
-    },
-  ];
+      meta: { pages: pdf.numPages, textPages: textPages.length, format: 'pdf' },
+    });
+  }
+
+  return { docs, ocrBlobs };
 };
 
-export const parseFile = async (file: File): Promise<DocumentRecord[]> => {
+export const parseFile = async (file: File): Promise<ParseFileResult> => {
   const name = file.name.toLowerCase();
 
   if (name.endsWith('.pdf')) {
@@ -229,24 +262,20 @@ export const parseFile = async (file: File): Promise<DocumentRecord[]> => {
   }
 
   const text = await file.text();
+  let docs: DocumentRecord[];
 
   if (name.endsWith('.jsonl') || name.endsWith('.ndjson')) {
-    return parseJsonl(text);
-  }
-
-  if (name.endsWith('.json')) {
+    docs = parseJsonl(text);
+  } else if (name.endsWith('.json')) {
     const jsonDocs = parseJson(text);
-    if (jsonDocs.length) {
-      return jsonDocs;
-    }
-    return parseJsonl(text);
+    docs = jsonDocs.length ? jsonDocs : parseJsonl(text);
+  } else if (name.endsWith('.csv')) {
+    docs = parseCsv(text);
+  } else {
+    docs = parsePlainText(text, 'text');
   }
 
-  if (name.endsWith('.csv')) {
-    return parseCsv(text);
-  }
-
-  return parsePlainText(text, 'text');
+  return { docs, ocrBlobs: [] };
 };
 
 export const parsePastedText = (value: string): DocumentRecord[] => parsePlainText(value, 'paste');
